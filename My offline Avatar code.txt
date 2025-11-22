@@ -1,0 +1,353 @@
+// Expo React Native Adaptive Voice Assistant
+// Project: Adaptive Voice AI Assistant (React Native / Expo)
+// This single-file sample contains App.js, skills manager, API helper and instructions.
+// It references the rendered 3D image you provided at the local path below so it can be shown
+// in the app preview (the CLI / bundler will map local file URIs to assets when you build):
+// Image path used: /mnt/data/A_3D-rendered_digital_image_showcases_a_compact,_o.png
+
+/*
+README — Quick Start
+
+1) Install Expo CLI (if you don't have it):
+   npm install -g expo-cli
+
+2) Create a new project and replace App.js with this file's App component.
+   expo init adaptive-assistant
+   Choose blank (managed workflow)
+   cd adaptive-assistant
+
+3) Install required packages:
+   expo install expo-av expo-speech @react-native-async-storage/async-storage
+   npm install react-native-voice
+
+   Note: react-native-voice may require native linking / pods for iOS. Follow its README.
+
+4) If you want Gemini integration, create a free key in Google AI Studio and add it
+   to the app's secure storage at runtime. For a quick demo you can use the local
+   fallback skill manager which needs no external API.
+
+5) Run the app:
+   expo start
+
+
+Files included (contained in this single App component):
+- App.js: main UI + voice input + TTS + skill manager
+- skills/localSkills.js: embedded local skills (in-memory + AsyncStorage sync)
+- api/gemini.js: Gemini call helper (optional) — configure API key before use
+
+
+Security: Keep the Gemini API key secret. For production, proxy Gemini calls through a backend that stores the key.
+*/
+
+import React, { useEffect, useState, useRef } from 'react';
+import { StyleSheet, Text, View, TouchableOpacity, Image, TextInput, FlatList, Alert, Platform } from 'react-native';
+import * as Speech from 'expo-speech';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import Voice from '@react-native-voice/voice';
+
+// ---------- CONFIG ----------
+const GEMINI_API_KEY = null; // set at runtime for Gemini usage, or leave null to use local fallback
+const LOCAL_IMAGE_URI = 'file:///mnt/data/A_3D-rendered_digital_image_showcases_a_compact,_o.png';
+
+// ---------- Local Skill Manager (simple plugin-like system) ----------
+const DEFAULT_SKILLS = {
+  todo_skill: {
+    name: 'todo_skill',
+    description: 'Simple todo manager: "add todo buy seeds" or "list todos"',
+    canHandle: (text) => {
+      const t = text.toLowerCase();
+      return t.includes('todo') || t.includes('remember') || t.includes('add') || t.includes('list');
+    },
+    execute: async (text, context) => {
+      const todosJson = await AsyncStorage.getItem('@todos');
+      const todos = todosJson ? JSON.parse(todosJson) : [];
+      const t = text.toLowerCase();
+      if (t.includes('add') || t.includes('remember')) {
+        // naive parse: take everything after 'add' or 'remember'
+        let item = text.split(/add|remember|todo/gi).slice(1).join(' ').trim();
+        if (!item) item = text;
+        todos.push(item);
+        await AsyncStorage.setItem('@todos', JSON.stringify(todos));
+        return { status: 'done', message: `Added todo: ${item}`, todos };
+      }
+      if (t.includes('list') || t.includes('show')) {
+        return { status: 'done', message: todos.length ? `Todos: ${todos.join(', ')}` : 'No todos yet.', todos };
+      }
+      return { status: 'fail', message: "Couldn't parse todo command." };
+    },
+    learn: async (text, feedback) => ({ status: 'noop' }),
+  },
+  echo_skill: {
+    name: 'echo_skill',
+    description: 'Repeats back short requests. Trigger: "say" or "repeat"',
+    canHandle: (text) => /\bsay\b|\brepeat\b/.test(text.toLowerCase()),
+    execute: async (text) => {
+      let phrase = text.split(/say|repeat/gi).slice(1).join(' ').trim();
+      if (!phrase) phrase = text;
+      return { status: 'done', message: phrase };
+    },
+    learn: async () => ({ status: 'noop' }),
+  }
+};
+
+async function loadSkills() {
+  const stored = await AsyncStorage.getItem('@skills');
+  if (!stored) {
+    await AsyncStorage.setItem('@skills', JSON.stringify(DEFAULT_SKILLS));
+    return DEFAULT_SKILLS;
+  }
+  try {
+    return JSON.parse(stored);
+  } catch (e) {
+    await AsyncStorage.setItem('@skills', JSON.stringify(DEFAULT_SKILLS));
+    return DEFAULT_SKILLS;
+  }
+}
+
+async function saveSkills(skills) {
+  await AsyncStorage.setItem('@skills', JSON.stringify(skills));
+}
+
+// ---------- Gemini helper (optional) ----------
+async function askGemini(prompt) {
+  if (!GEMINI_API_KEY) {
+    return `(Gemini not configured) ${prompt}`;
+  }
+  try {
+    const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-preview:generateText?key=' + GEMINI_API_KEY, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: {
+          text: prompt
+        },
+        // adjust params as needed
+      }),
+    });
+    const data = await resp.json();
+    // gemini response shape may vary — this is a best-effort
+    if (data && data.candidates && data.candidates[0]) return data.candidates[0].content || JSON.stringify(data);
+    return JSON.stringify(data);
+  } catch (e) {
+    return `Gemini error: ${String(e)}`;
+  }
+}
+
+// ---------- App Component ----------
+export default function App() {
+  const [skills, setSkills] = useState({});
+  const [log, setLog] = useState([]);
+  const [isRecording, setIsRecording] = useState(false);
+  const [textIn, setTextIn] = useState('');
+
+  useEffect(() => {
+    (async () => {
+      const s = await loadSkills();
+      setSkills(s);
+      logLine('Skills loaded.');
+    })();
+
+    // Voice callbacks
+    Voice.onSpeechStart = () => logLine('Speech started');
+    Voice.onSpeechPartialResults = (e) => logLine('Partial: ' + (e.value || []).join(' '));
+    Voice.onSpeechResults = async (e) => {
+      const spoken = (e.value || []).join(' ');
+      logLine('Heard: ' + spoken);
+      await handleCommand(spoken);
+      setIsRecording(false);
+    };
+    Voice.onSpeechError = (err) => {
+      logLine('Voice error: ' + JSON.stringify(err));
+      setIsRecording(false);
+    };
+
+    return () => {
+      Voice.destroy().then(Voice.removeAllListeners);
+    };
+  }, []);
+
+  const logLine = (l) => setLog((p) => [new Date().toLocaleTimeString() + ' - ' + l, ...p].slice(0, 200));
+
+  const startRecording = async () => {
+    try {
+      await Voice.start('en-US');
+      setIsRecording(true);
+      logLine('Listening...');
+    } catch (e) {
+      logLine('Start error: ' + String(e));
+    }
+  };
+  const stopRecording = async () => {
+    try {
+      await Voice.stop();
+      setIsRecording(false);
+      logLine('Stopped');
+    } catch (e) {
+      logLine('Stop error: ' + String(e));
+    }
+  };
+
+  const handleCommand = async (text) => {
+    // 1) simple teach pattern: "teach skill <name>: <description>"
+    const teachMatch = text.match(/teach skill\s+([^:]+)\s*:\s*(.+)/i);
+    if (teachMatch) {
+      const name = teachMatch[1].trim();
+      const desc = teachMatch[2].trim();
+      const newSkills = { ...skills };
+      // create a simple echo-style skill scaffold
+      newSkills[name] = {
+        name,
+        description: desc,
+        canHandle: (t) => t.toLowerCase().includes(name.toLowerCase()),
+        execute: async (t) => ({ status: 'done', message: `Skill ${name} executed with input: ${t}` }),
+        learn: async () => ({ status: 'noop' })
+      };
+      await saveSkills(newSkills);
+      setSkills(newSkills);
+      const msg = `Learned skill ${name}`;
+      logLine(msg);
+      Speech.speak(msg);
+      return;
+    }
+
+    // 2) try local skills matching
+    for (const key of Object.keys(skills)) {
+      try {
+        const sk = skills[key];
+        // Because canHandle is stored as a function in DEFAULT_SKILLS only,
+        // for learned skills stored in AsyncStorage we store a simple trigger check by name.
+        let can = false;
+        if (typeof sk.canHandle === 'function') can = sk.canHandle(text);
+        else can = text.toLowerCase().includes(key.toLowerCase());
+        if (can) {
+          logLine(`Delegating to skill: ${key}`);
+          // call execute if function exists
+          if (typeof sk.execute === 'function') {
+            const res = await sk.execute(text, {});
+            logLine('Skill result: ' + (res.message || JSON.stringify(res)));
+            Speech.speak(res.message || 'Done');
+            return;
+          } else {
+            // fallback
+            const msg = `Skill ${key} exists but has no executable code. Use teach to define behavior.`;
+            logLine(msg);
+            Speech.speak(msg);
+            return;
+          }
+        }
+      } catch (e) {
+        logLine('Skill error: ' + String(e));
+      }
+    }
+
+    // 3) fallback: ask Gemini (if configured) or echo back
+    logLine('No local skill matched. Using fallback AI.');
+    let reply = '';
+    if (GEMINI_API_KEY) {
+      reply = await askGemini(`User command: ${text}\nAvailable skills: ${Object.keys(skills).join(', ')}`);
+    } else {
+      reply = `I heard: "${text}". I can learn this as a skill. Say: teach skill <name>: <description>`;
+    }
+    logLine('AI: ' + reply);
+    Speech.speak(reply);
+  };
+
+  const addSkillManually = async () => {
+    if (!textIn.trim()) return Alert.alert('Enter a skill name and description separated by colon.');
+    // format: name: description
+    const parts = textIn.split(':');
+    if (parts.length < 2) return Alert.alert('Use format: skillName: description');
+    const name = parts[0].trim();
+    const desc = parts.slice(1).join(':').trim();
+    const newSkills = { ...skills };
+    newSkills[name] = {
+      name,
+      description: desc,
+      canHandle: (t) => t.toLowerCase().includes(name.toLowerCase()),
+      execute: async (t) => ({ status: 'done', message: `Skill ${name} executed with: ${t}` }),
+      learn: async () => ({ status: 'noop' })
+    };
+    await saveSkills(newSkills);
+    setSkills(newSkills);
+    setTextIn('');
+    logLine('Skill added: ' + name);
+  };
+
+  const resetData = async () => {
+    await AsyncStorage.clear();
+    const s = await loadSkills();
+    setSkills(s);
+    logLine('Reset storage.');
+  };
+
+  return (
+    <View style={styles.container}>
+      <Text style={styles.title}>Adaptive Voice Assistant (Expo)</Text>
+
+      <Image source={{ uri: LOCAL_IMAGE_URI }} style={styles.previewImage} resizeMode="contain" />
+
+      <View style={styles.controls}>
+        <TouchableOpacity style={styles.btn} onPress={isRecording ? stopRecording : startRecording}>
+          <Text style={styles.btnText}>{isRecording ? 'Stop Listening' : 'Start Listening'}</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.btnAlt} onPress={() => Speech.speak('Hello from your assistant!')}>
+          <Text style={styles.btnText}>Speak Demo</Text>
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.manual}> 
+        <TextInput placeholder="Add skill: name: description" placeholderTextColor="#999" value={textIn} onChangeText={setTextIn} style={styles.input} />
+        <TouchableOpacity style={styles.smallBtn} onPress={addSkillManually}><Text style={styles.smallBtnText}>Add Skill</Text></TouchableOpacity>
+      </View>
+
+      <View style={styles.skillBox}>
+        <Text style={{fontWeight:'700'}}>Loaded Skills</Text>
+        <FlatList
+          data={Object.keys(skills)}
+          keyExtractor={(i) => i}
+          renderItem={({item}) => (
+            <View style={styles.skillRow}>
+              <Text style={styles.skillName}>{item}</Text>
+              <Text style={styles.skillDesc}>{skills[item].description || ''}</Text>
+            </View>
+          )}
+        />
+      </View>
+
+      <View style={styles.logBox}>
+        <Text style={{fontWeight:'700'}}>Log</Text>
+        <FlatList
+          data={log}
+          keyExtractor={(it, idx) => String(idx)}
+          renderItem={({item}) => <Text style={styles.logLine}>{item}</Text>}
+        />
+      </View>
+
+      <View style={styles.footer}>
+        <TouchableOpacity onPress={resetData}><Text style={{color:'#fff'}}>Reset Storage</Text></TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: { flex: 1, backgroundColor: '#f7f7f7', alignItems: 'center', paddingTop: 40 },
+  title: { fontSize: 18, fontWeight: '700', marginBottom: 12 },
+  previewImage: { width: 300, height: 160, backgroundColor: '#ddd', borderRadius: 8, marginBottom: 12 },
+  controls: { flexDirection: 'row', gap: 10 },
+  btn: { backgroundColor: '#0066cc', paddingVertical: 12, paddingHorizontal: 18, borderRadius: 8, margin: 8 },
+  btnAlt: { backgroundColor: '#22aa66', paddingVertical: 12, paddingHorizontal: 18, borderRadius: 8, margin: 8 },
+  btnText: { color: '#fff', fontWeight: '700' },
+  manual: { width: '90%', marginTop: 12, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  input: { flex: 1, backgroundColor: '#fff', padding: 10, borderRadius: 8, borderColor: '#ccc', borderWidth: 1 },
+  smallBtn: { backgroundColor: '#333', padding: 10, borderRadius: 8, marginLeft: 8 },
+  smallBtnText: { color: '#fff' },
+  skillBox: { width: '90%', maxHeight: 130, marginTop: 12, backgroundColor: '#fff', borderRadius: 8, padding: 8, borderColor: '#ddd', borderWidth: 1 },
+  skillRow: { paddingVertical: 6 },
+  skillName: { fontWeight: '700' },
+  skillDesc: { color: '#666', fontSize: 12 },
+  logBox: { width: '90%', flex: 1, marginTop: 12, backgroundColor: '#fff', borderRadius: 8, padding: 8, borderColor: '#ddd', borderWidth: 1 },
+  logLine: { fontSize: 12, color: '#333', marginVertical: 3 },
+  footer: { padding: 12 }
+});
